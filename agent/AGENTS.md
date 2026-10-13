@@ -1,0 +1,1 @@
+/Users/chan/.agents/AGENTS.md
