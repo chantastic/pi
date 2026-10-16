@@ -1,6 +1,5 @@
 # Secrets and machine/work-specific configuration
 agent/auth.json
-agent/models.json
 agent/trust.json
 
 # Ephemeral and generated state

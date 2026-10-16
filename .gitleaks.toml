@@ -1,0 +1,21 @@
+# Secret scanning for this repo. Run by .githooks/pre-commit.
+[extend]
+useDefault = true
+
+# Inline credentials in pi config (models.json, settings.json, extensions).
+# pi also accepts env-var names ("MY_KEY") and shell commands ("!op read ..."),
+# which are safe and allowlisted below.
+[[rules]]
+id = "pi-inline-credential"
+description = "Inline API key or auth header value"
+regex = '''(?i)"(?:apiKey|api_key|key|token|authorization|x-api-key|cf-aig-authorization)"\s*:\s*"([^"]{12,})"'''
+secretGroup = 1
+[[rules.allowlists]]
+regexes = ['''^[A-Z][A-Z0-9_]*$''', '''^!''', '''^\{[A-Z0-9_]+\}$''']
+
+# Real Cloudflare account/gateway IDs instead of {CLOUDFLARE_*} placeholders.
+[[rules]]
+id = "cloudflare-gateway-account-id"
+description = "Hardcoded Cloudflare AI Gateway account ID"
+regex = '''gateway\.ai\.cloudflare\.com/v1/([0-9a-f]{32})'''
+secretGroup = 1

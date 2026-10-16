@@ -52,6 +52,18 @@ export interface QuorumRun {
 	details: QuorumDetails;
 }
 
+export type QuorumPhase = "independent" | "deliberation" | "synthesis";
+
+export interface QuorumProgress {
+	phase: QuorumPhase;
+	completed: number;
+	total: number;
+	succeeded: number;
+	current?: string;
+}
+
+export type QuorumProgressHandler = (progress: QuorumProgress) => void;
+
 const INDEPENDENT_SYSTEM_PROMPT =
 	`You are an independent member of a high-stakes decision quorum. Audit the supplied artifact rigorously and form your own view before seeing anyone else's.
 
@@ -282,6 +294,7 @@ export async function runQuorum(
 	source: QuorumSource,
 	focus: string,
 	signal: AbortSignal,
+	onProgress?: QuorumProgressHandler,
 ): Promise<QuorumRun> {
 	const resolved = resolvePanelModels(ctx, config);
 	if (resolved.panels.length < config.minimumPanelists) {
@@ -298,6 +311,14 @@ export async function runQuorum(
 	}));
 	const usage = emptyUsage();
 	const basePrompt = sourceBlock(source, focus);
+	let independentCompleted = 0;
+	let independentSucceeded = 0;
+	onProgress?.({
+		phase: "independent",
+		completed: independentCompleted,
+		total: resolved.panels.length,
+		succeeded: independentSucceeded,
+	});
 
 	await Promise.all(
 		resolved.panels.map(async (panel, index) => {
@@ -314,8 +335,18 @@ export async function runQuorum(
 				reports[index].initial = result.text;
 				reports[index].initialUsage = result.usage;
 				addUsage(usage, result.usage);
+				independentSucceeded += 1;
 			} catch (error) {
 				reports[index].error = errorText(error);
+			} finally {
+				independentCompleted += 1;
+				onProgress?.({
+					phase: "independent",
+					completed: independentCompleted,
+					total: resolved.panels.length,
+					succeeded: independentSucceeded,
+					current: panel.label,
+				});
 			}
 		}),
 	);
@@ -334,6 +365,14 @@ export async function runQuorum(
 	}
 
 	const independentReviews = formatAnonymousReviews(successfulInitial, "initial");
+	let deliberationCompleted = 0;
+	let deliberationSucceeded = 0;
+	onProgress?.({
+		phase: "deliberation",
+		completed: deliberationCompleted,
+		total: successfulInitial.length,
+		succeeded: deliberationSucceeded,
+	});
 	await Promise.all(
 		resolved.panels.map(async (panel, index) => {
 			if (!reports[index].initial) return;
@@ -352,8 +391,18 @@ export async function runQuorum(
 				reports[index].deliberation = result.text;
 				reports[index].deliberationUsage = result.usage;
 				addUsage(usage, result.usage);
+				deliberationSucceeded += 1;
 			} catch (error) {
 				reports[index].deliberationError = errorText(error);
+			} finally {
+				deliberationCompleted += 1;
+				onProgress?.({
+					phase: "deliberation",
+					completed: deliberationCompleted,
+					total: successfulInitial.length,
+					succeeded: deliberationSucceeded,
+					current: panel.label,
+				});
 			}
 		}),
 	);
@@ -377,8 +426,17 @@ export async function runQuorum(
 	const synthesisErrors: string[] = [];
 	let synthesis: { text: string; usage: Usage } | undefined;
 	let chair: ResolvedPanel | undefined;
+	let synthesisCompleted = 0;
+	onProgress?.({ phase: "synthesis", completed: 0, total: chairCandidates.length, succeeded: 0 });
 
 	for (const candidate of chairCandidates) {
+		onProgress?.({
+			phase: "synthesis",
+			completed: synthesisCompleted,
+			total: chairCandidates.length,
+			succeeded: 0,
+			current: candidate.label,
+		});
 		try {
 			synthesis = await askModel(
 				ctx,
@@ -391,10 +449,26 @@ export async function runQuorum(
 			);
 			chair = candidate;
 			addUsage(usage, synthesis.usage);
+			synthesisCompleted += 1;
+			onProgress?.({
+				phase: "synthesis",
+				completed: synthesisCompleted,
+				total: chairCandidates.length,
+				succeeded: 1,
+				current: candidate.label,
+			});
 			break;
 		} catch (error) {
 			throwIfAborted(signal);
 			synthesisErrors.push(`${candidate.label}: ${errorText(error)}`);
+			synthesisCompleted += 1;
+			onProgress?.({
+				phase: "synthesis",
+				completed: synthesisCompleted,
+				total: chairCandidates.length,
+				succeeded: 0,
+				current: candidate.label,
+			});
 		}
 	}
 

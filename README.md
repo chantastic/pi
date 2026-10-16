@@ -15,6 +15,15 @@ Personal configuration for the Pi coding agent.
 - `questionnaire.ts` — adds an interactive questionnaire tool for choosing from options or entering custom answers.
 - `video-editor.ts` — adds commands that route video editing requests to the video pipeline skills.
 
+## Secret scanning
+
+A pre-commit hook runs [gitleaks](https://github.com/gitleaks/gitleaks) on staged changes using `.gitleaks.toml` (default rules plus pi-specific checks for inline API keys and hardcoded Cloudflare account IDs). One-time setup per clone:
+
+```sh
+brew install gitleaks
+git config core.hooksPath .githooks
+```
+
 ## Ignored files
 
 The repo excludes local secrets, sessions, and installed binaries:

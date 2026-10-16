@@ -11,6 +11,10 @@ A normal run makes seven model calls:
 2. The same three models receive all anonymized reviews and reconsider in parallel.
 3. One configured chair synthesizes a single answer. If the chair fails, another successful panelist is tried.
 
+Interactive runs happen in the background. A widget below the editor shows the active phase, completed calls, successful
+calls, and elapsed time while you continue working. If the review finishes during an agent run, its guidance appears as
+soon as that run settles.
+
 The visible result contains only the synthesis. Expand the custom message to inspect individual reviews, reconsidered
 positions, model IDs, usage, and cost.
 
@@ -24,11 +28,13 @@ positions, model IDs, usage, and cost.
 /quorum document docs/plan.md -- Is this technically sound?
 /quorum docs/plan.md -- Evaluate launch readiness
 /quorum status
+/quorum cancel
 /quorum help
 ```
 
-Bare `/quorum` offers the last successful `write`/`edit` target and the current session when both are available. In
-non-TUI modes it defaults to the session.
+Bare `/quorum` offers the last successful `write`/`edit` target and the current session when both are available. Only one
+background job runs per session; use `/quorum cancel` before replacing it. Non-TUI modes default to the session and wait
+for completion.
 
 Session review honors the active branch and compaction state. It includes user/assistant text, tool calls, bounded tool
 results, and summaries, but excludes assistant thinking and previous quorum reports.
@@ -80,7 +86,8 @@ Quorum records nested-call usage and estimated provider cost in its custom messa
 launched by a command rather than a tool result, Pi's normal session footer does not add these calls to its aggregate
 usage.
 
-Press Escape while the loader is visible to abort all in-flight calls.
+Use `/quorum cancel` to abort all in-flight calls. Session switching, reload, and shutdown also cancel the active job;
+background work does not survive the Pi process.
 
 ## Installation
 

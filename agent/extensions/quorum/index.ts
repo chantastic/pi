@@ -1,8 +1,15 @@
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { BorderedLoader, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { loadConfig, QUORUM_CONFIG_PATH, type QuorumConfig } from "./config.ts";
-import { type QuorumDetails, type QuorumRun, resolvePanelModels, runQuorum } from "./quorum.ts";
+import {
+	type QuorumDetails,
+	type QuorumPhase,
+	type QuorumProgress,
+	type QuorumRun,
+	resolvePanelModels,
+	runQuorum,
+} from "./quorum.ts";
 import {
 	buildSessionSource,
 	displayPath,
@@ -14,12 +21,25 @@ import {
 
 const DEFAULT_FOCUS =
 	"Infer the artifact's primary objective. Evaluate correctness, coherence, quality, material risks, blind spots, and the highest-leverage next actions.";
+const JOB_STATUS_KEY = "quorum-job";
 
 interface ParsedCommand {
-	action: "run" | "status" | "help";
+	action: "run" | "status" | "cancel" | "help";
 	sourceMode: "auto" | "session" | "latest" | "document";
 	path?: string;
 	focus?: string;
+}
+
+interface QuorumJob {
+	controller: AbortController;
+	ctx: ExtensionCommandContext;
+	source: QuorumSource;
+	focus: string;
+	startedAt: number;
+	state: "running" | "cancelling" | "waiting";
+	progress?: QuorumProgress;
+	run?: QuorumRun;
+	timer?: ReturnType<typeof setInterval>;
 }
 
 function splitFocus(args: string): { sourcePart: string; focus?: string } {
@@ -32,6 +52,7 @@ function parseCommand(args: string, cwd: string): ParsedCommand {
 	const trimmed = args.trim();
 	if (!trimmed) return { action: "run", sourceMode: "auto" };
 	if (trimmed === "status") return { action: "status", sourceMode: "auto" };
+	if (trimmed === "cancel" || trimmed === "stop") return { action: "cancel", sourceMode: "auto" };
 	if (trimmed === "help" || trimmed === "--help" || trimmed === "-h") {
 		return { action: "help", sourceMode: "auto" };
 	}
@@ -62,7 +83,7 @@ function parseCommand(args: string, cwd: string): ParsedCommand {
 function helpText(): string {
 	return `# Quorum
 
-Run independent frontier-model reviews, one cross-review round, then a single synthesis.
+Start a background frontier-model review, continue working, and receive unified guidance when it finishes.
 
 - \`/quorum\` — choose latest edited file or current session
 - \`/quorum session [focus]\`
@@ -70,7 +91,10 @@ Run independent frontier-model reviews, one cross-review round, then a single sy
 - \`/quorum document <path> [-- focus]\`
 - \`/quorum <path> [-- focus]\`
 - \`/quorum <focus>\` — choose a source, then apply the focus
-- \`/quorum status\` — show model resolution and inferred latest file
+- \`/quorum status\` — show the active job, model resolution, and inferred latest file
+- \`/quorum cancel\` — cancel the active background job
+
+Interactive runs continue in the background. Non-interactive runs wait for completion.
 
 Configuration: \`${QUORUM_CONFIG_PATH}\``;
 }
@@ -125,11 +149,81 @@ async function resolveSource(
 	return loadDocumentSource(path, ctx.cwd, config.maxSourceChars);
 }
 
-function statusText(config: QuorumConfig, ctx: ExtensionCommandContext): string {
+function elapsedText(startedAt: number): string {
+	const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1_000));
+	const minutes = Math.floor(seconds / 60);
+	const remainder = seconds % 60;
+	return minutes > 0 ? `${minutes}m ${remainder}s` : `${seconds}s`;
+}
+
+function phaseLabel(phase: QuorumPhase): string {
+	switch (phase) {
+		case "independent":
+			return "Independent reviews";
+		case "deliberation":
+			return "Cross-review";
+		case "synthesis":
+			return "Synthesis";
+	}
+}
+
+function jobProgressText(job: QuorumJob): string {
+	if (job.state === "cancelling") return "Cancelling in-flight model calls…";
+	if (job.state === "waiting") return "Complete · waiting for the current agent run to settle";
+	if (!job.progress) return "Starting model calls…";
+	const { completed, total, succeeded, current } = job.progress;
+	const success = completed > 0 ? ` · ${succeeded} succeeded` : "";
+	const active = job.progress.phase === "synthesis" && current ? ` · chair: ${current}` : "";
+	return `${phaseLabel(job.progress.phase)}: ${completed}/${total}${success}${active}`;
+}
+
+function jobStatusText(job: QuorumJob): string {
+	if (job.state === "waiting") return `quorum: complete · ${elapsedText(job.startedAt)}`;
+	if (job.state === "cancelling") return "quorum: cancelling";
+	if (!job.progress) return `quorum: starting · ${elapsedText(job.startedAt)}`;
+	return `quorum: ${job.progress.phase} ${job.progress.completed}/${job.progress.total} · ${elapsedText(job.startedAt)}`;
+}
+
+function updateJobUi(job: QuorumJob): void {
+	job.ctx.ui.setStatus(JOB_STATUS_KEY, jobStatusText(job));
+	job.ctx.ui.setWidget(
+		JOB_STATUS_KEY,
+		[
+			`QUORUM · ${job.source.label} · ${elapsedText(job.startedAt)}`,
+			jobProgressText(job),
+			job.state === "waiting" ? "Guidance will appear as soon as Pi is idle." : "Continue working · /quorum cancel to stop",
+		],
+		{ placement: "belowEditor" },
+	);
+}
+
+function clearJobUi(ctx: ExtensionContext): void {
+	ctx.ui.setStatus(JOB_STATUS_KEY, undefined);
+	ctx.ui.setWidget(JOB_STATUS_KEY, undefined);
+}
+
+function stopJobTimer(job: QuorumJob): void {
+	if (job.timer) clearInterval(job.timer);
+	job.timer = undefined;
+}
+
+function activeJobMarkdown(job: QuorumJob): string {
+	return [
+		"## Active job",
+		`- Source: \`${job.source.label}\``,
+		`- State: ${job.state}`,
+		`- Progress: ${jobProgressText(job)}`,
+		`- Elapsed: ${elapsedText(job.startedAt)}`,
+	].join("\n");
+}
+
+function statusText(config: QuorumConfig, ctx: ExtensionCommandContext, activeJob?: QuorumJob): string {
 	const resolved = resolvePanelModels(ctx, config);
 	const latest = findLatestProducedDocument(ctx.sessionManager.getBranch(), ctx.cwd);
 	const lines = [
 		"# Quorum status",
+		"",
+		activeJob ? activeJobMarkdown(activeJob) : "No active background job.",
 		"",
 		`Config: \`${QUORUM_CONFIG_PATH}\``,
 		`Reasoning: \`${config.reasoningEffort}\``,
@@ -155,39 +249,6 @@ function isAbort(error: unknown): boolean {
 		: error instanceof Error && (error.name === "AbortError" || /cancelled|aborted/i.test(error.message));
 }
 
-async function runWithLoader(
-	ctx: ExtensionCommandContext,
-	task: (signal: AbortSignal) => Promise<QuorumRun>,
-): Promise<{ run?: QuorumRun; error?: string; cancelled?: true }> {
-	if (ctx.mode !== "tui") {
-		try {
-			return { run: await task(new AbortController().signal) };
-		} catch (error) {
-			if (isAbort(error)) return { cancelled: true };
-			return { error: error instanceof Error ? error.message : String(error) };
-		}
-	}
-
-	const result = await ctx.ui.custom<{ run?: QuorumRun; error?: string } | null>((tui, theme, _kb, done) => {
-		const loader = new BorderedLoader(
-			tui,
-			theme,
-			"Quorum: independent reviews → cross-review → unified guidance (Esc to cancel)",
-		);
-		loader.onAbort = () => done(null);
-		task(loader.signal)
-			.then((run) => done({ run }))
-			.catch((error) => {
-				if (isAbort(error)) done(null);
-				else done({ error: error instanceof Error ? error.message : String(error) });
-			});
-		return loader;
-	});
-
-	if (result === null) return { cancelled: true };
-	return result;
-}
-
 function contentString(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
@@ -204,6 +265,78 @@ function formatTokens(value: number): string {
 }
 
 export default function quorumExtension(pi: ExtensionAPI) {
+	let activeJob: QuorumJob | undefined;
+	let disposed = false;
+
+	function publishRun(job: QuorumJob, ctx: ExtensionContext): void {
+		if (disposed || activeJob !== job || !job.run) return;
+		stopJobTimer(job);
+		pi.sendMessage({
+			customType: "quorum",
+			content: job.run.guidance,
+			display: true,
+			details: job.run.details,
+		});
+		clearJobUi(ctx);
+		activeJob = undefined;
+		ctx.ui.notify(
+			`Quorum complete: ${job.run.details.panel.filter((panel) => panel.initial).length} panelists, $${
+				job.run.details.usage.cost.toFixed(4)
+			}`,
+			"info",
+		);
+	}
+
+	function launchBackgroundJob(
+		ctx: ExtensionCommandContext,
+		config: QuorumConfig,
+		source: QuorumSource,
+		focus: string,
+	): void {
+		const job: QuorumJob = {
+			controller: new AbortController(),
+			ctx,
+			source,
+			focus,
+			startedAt: Date.now(),
+			state: "running",
+		};
+		activeJob = job;
+		updateJobUi(job);
+		job.timer = setInterval(() => {
+			if (!disposed && activeJob === job) updateJobUi(job);
+		}, 1_000);
+		job.timer.unref?.();
+
+		void runQuorum(ctx, config, source, focus, job.controller.signal, (progress) => {
+			if (disposed || activeJob !== job) return;
+			job.progress = progress;
+			updateJobUi(job);
+		})
+			.then((run) => {
+				if (disposed || activeJob !== job) return;
+				job.run = run;
+				stopJobTimer(job);
+				if (ctx.isIdle()) {
+					publishRun(job, ctx);
+					return;
+				}
+				job.state = "waiting";
+				updateJobUi(job);
+				ctx.ui.notify("Quorum complete; guidance will appear when the current agent run settles", "info");
+			})
+			.catch((error) => {
+				if (disposed || activeJob !== job) return;
+				stopJobTimer(job);
+				clearJobUi(ctx);
+				activeJob = undefined;
+				if (isAbort(error)) ctx.ui.notify("Quorum cancelled", "info");
+				else ctx.ui.notify(`Quorum failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+			});
+
+		ctx.ui.notify(`Quorum started in the background for ${source.label}`, "info");
+	}
+
 	pi.registerMessageRenderer("quorum", (message, { expanded, outputPad }, theme) => {
 		const details = message.details as QuorumDetails | undefined;
 		const box = new Box(outputPad, 1, (text) => theme.bg("customMessageBg", text));
@@ -261,16 +394,53 @@ export default function quorumExtension(pi: ExtensionAPI) {
 		return box;
 	});
 
+	pi.on("agent_settled", (_event, ctx) => {
+		if (activeJob?.state === "waiting" && activeJob.run && ctx.isIdle()) publishRun(activeJob, ctx);
+	});
+
+	pi.on("session_shutdown", (_event, ctx) => {
+		disposed = true;
+		if (activeJob) {
+			activeJob.controller.abort();
+			stopJobTimer(activeJob);
+			activeJob = undefined;
+		}
+		ctx.ui.setStatus(JOB_STATUS_KEY, undefined);
+		ctx.ui.setWidget(JOB_STATUS_KEY, undefined);
+	});
+
 	pi.registerCommand("quorum", {
-		description: "Get unified guidance from a deliberating frontier-model panel",
+		description: "Start a background review with a deliberating frontier-model panel",
 		getArgumentCompletions: (prefix) => {
-			const items = ["session", "latest", "document", "status", "help"]
+			const items = ["session", "latest", "document", "status", "cancel", "help"]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value }));
 			return items.length > 0 ? items : null;
 		},
 		handler: async (args, ctx) => {
-			await ctx.waitForIdle();
+			const parsed = parseCommand(args, ctx.cwd);
+			if (parsed.action === "help") {
+				sendPlainMessage(pi, "quorum-help", helpText());
+				return;
+			}
+			if (parsed.action === "cancel") {
+				if (!activeJob) {
+					ctx.ui.notify("No active Quorum job", "info");
+					return;
+				}
+				if (activeJob.run) {
+					const job = activeJob;
+					activeJob = undefined;
+					stopJobTimer(job);
+					clearJobUi(ctx);
+					ctx.ui.notify("Completed Quorum guidance discarded", "info");
+					return;
+				}
+				activeJob.state = "cancelling";
+				activeJob.controller.abort();
+				updateJobUi(activeJob);
+				return;
+			}
 
 			let config: QuorumConfig;
 			try {
@@ -280,13 +450,18 @@ export default function quorumExtension(pi: ExtensionAPI) {
 				return;
 			}
 
-			const parsed = parseCommand(args, ctx.cwd);
-			if (parsed.action === "help") {
-				sendPlainMessage(pi, "quorum-help", helpText());
+			if (parsed.action === "status") {
+				sendPlainMessage(pi, "quorum-status", statusText(config, ctx, activeJob));
 				return;
 			}
-			if (parsed.action === "status") {
-				sendPlainMessage(pi, "quorum-status", statusText(config, ctx));
+			if (activeJob) {
+				ctx.ui.notify(`Quorum is already running for ${activeJob.source.label}; use /quorum cancel first`, "warning");
+				return;
+			}
+
+			await ctx.waitForIdle();
+			if (activeJob) {
+				ctx.ui.notify(`Quorum is already running for ${activeJob.source.label}`, "warning");
 				return;
 			}
 
@@ -303,28 +478,23 @@ export default function quorumExtension(pi: ExtensionAPI) {
 			}
 
 			const focus = parsed.focus?.trim() || DEFAULT_FOCUS;
-			const outcome = await runWithLoader(ctx, (signal) => runQuorum(ctx, config, source!, focus, signal));
-			if (outcome.cancelled) {
-				ctx.ui.notify("Quorum cancelled", "info");
-				return;
-			}
-			if (outcome.error || !outcome.run) {
-				ctx.ui.notify(`Quorum failed: ${outcome.error ?? "unknown error"}`, "error");
+			if (ctx.mode === "tui") {
+				launchBackgroundJob(ctx, config, source, focus);
 				return;
 			}
 
-			pi.sendMessage({
-				customType: "quorum",
-				content: outcome.run.guidance,
-				display: true,
-				details: outcome.run.details,
-			});
-			ctx.ui.notify(
-				`Quorum complete: ${outcome.run.details.panel.filter((panel) => panel.initial).length} panelists, $${
-					outcome.run.details.usage.cost.toFixed(4)
-				}`,
-				"info",
-			);
+			try {
+				const run = await runQuorum(ctx, config, source, focus, new AbortController().signal);
+				pi.sendMessage({ customType: "quorum", content: run.guidance, display: true, details: run.details });
+				ctx.ui.notify(
+					`Quorum complete: ${run.details.panel.filter((panel) => panel.initial).length} panelists, $${
+						run.details.usage.cost.toFixed(4)
+					}`,
+					"info",
+				);
+			} catch (error) {
+				ctx.ui.notify(`Quorum failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+			}
 		},
 	});
 }
