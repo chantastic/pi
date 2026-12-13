@@ -32,6 +32,20 @@ export default function (pi: ExtensionAPI) {
 		headers: { "cf-aig-authorization": `Bearer ${key}` },
 		models: [
 			{
+				id: "gemini-4-carbon",
+				name: "gemini 4 carbon",
+				reasoning: true,
+				input: ["text", "image"],
+				cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
+				contextWindow: 1048576,
+				maxTokens: 32768,
+				thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null },
+				inputLimits: {
+					maxRequestBytes: 20971520,
+					images: { maxPerRequest: 3600, resize: { maxWidth: 2000, maxHeight: 2000, maxBytes: 4718592, jpegQuality: 80 } },
+				},
+			},
+			{
 				id: "gemini-4-neon",
 				name: "gemini 4 neon",
 				reasoning: true,
