@@ -1,12 +1,13 @@
 {
   "lastChangelogVersion": "1.5.2",
   "defaultProvider": "cloudflare-ai-gateway",
-  "defaultModel": "claude-opus-5-5",
+  "defaultModel": "gpt-6.3-astra",
   "defaultThinkingLevel": "medium",
   "enableSkillCommands": true,
   "enabledModels": [
+    "cloudflare-ai-gateway/gpt-6.3-astra",
+    "cloudflare-ai-gateway/claude-opus-5-5",
     "cloudflare-ai-gateway/claude-fable-5-2",
-    "cloudflare-ai-gateway/gpt-6.2-astra",
     "cloudflare-google/gemini-4-carbon",
     "cloudflare-ai-gateway/grok-4.7",
     "cloudflare-ai-gateway/muse-wonder-1.0",
